@@ -1,5 +1,4 @@
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
+using SkiaSharp;
 
 namespace Shenok.Back.RecognitionService.Infrastructure.Imaging;
 
@@ -24,27 +23,36 @@ internal static class LayoutV1Card
         var width = LayoutV1Geometry.CardWidth * pixelsPerModule;
         var height = LayoutV1Geometry.CardHeight * pixelsPerModule;
         var levelBytes = levels.ToArray();
-        using var image = new Image<L8>(width, height, new L8(LayoutV1Geometry.Background));
-        image.ProcessPixelRows(accessor =>
-        {
-            for (var y = 0; y < height; y++)
-            {
-                var row = accessor.GetRowSpan(y);
-                var moduleY = (y + 0.5) / pixelsPerModule;
-                for (var x = 0; x < width; x++)
-                {
-                    var moduleX = (x + 0.5) / pixelsPerModule;
-                    if (drawDecorativeAudio && IsDecoration(moduleX, moduleY))
-                        row[x] = new L8(LayoutV1Geometry.Decorative);
-                    if (LayoutV1Geometry.ContainsInk(moduleX, moduleY, levelBytes))
-                        row[x] = new L8(LayoutV1Geometry.Ink);
-                }
-            }
-        });
 
-        using var stream = new MemoryStream();
-        image.SaveAsPng(stream);
-        return stream.ToArray();
+        using var surface = SKSurface.Create(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul));
+        var canvas = surface.Canvas;
+        canvas.Clear(new SKColor(LayoutV1Geometry.Background));
+
+        using var paint = new SKPaint { IsAntialias = false };
+
+        for (var y = 0; y < height; y++)
+        {
+            var moduleY = (y + 0.5) / pixelsPerModule;
+            for (var x = 0; x < width; x++)
+            {
+                var moduleX = (x + 0.5) / pixelsPerModule;
+                byte color;
+
+                if (drawDecorativeAudio && IsDecoration(moduleX, moduleY))
+                    color = LayoutV1Geometry.Decorative;
+                else if (LayoutV1Geometry.ContainsInk(moduleX, moduleY, levelBytes))
+                    color = LayoutV1Geometry.Ink;
+                else
+                    color = LayoutV1Geometry.Background;
+
+                paint.Color = new SKColor(color, color, color, 255);
+                canvas.DrawPoint(x, y, paint);
+            }
+        }
+
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
     }
 
     /// <summary>

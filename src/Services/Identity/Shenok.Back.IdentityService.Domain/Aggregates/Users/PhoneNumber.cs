@@ -6,6 +6,7 @@ namespace Shenok.Back.IdentityService.Domain.Aggregates.Users;
 public sealed record PhoneNumber
 {
     private static readonly Regex Digits = new(@"\d+", RegexOptions.Compiled);
+    private static readonly Regex IranianMobile = new(@"^9\d{9}$", RegexOptions.Compiled);
 
     public string Value { get; private set; } = string.Empty;
 
@@ -28,7 +29,7 @@ public sealed record PhoneNumber
         else if (digits.StartsWith('0'))
             digits = digits[1..];
 
-        if (!Regex.IsMatch(digits, @"^9\d{9}$"))
+        if (!IranianMobile.IsMatch(digits))
             throw new InvalidPhoneNumberException("Phone number must be an Iranian mobile.");
 
         return new PhoneNumber($"+98{digits}");

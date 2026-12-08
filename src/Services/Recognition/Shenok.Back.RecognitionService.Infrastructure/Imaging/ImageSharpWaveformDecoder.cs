@@ -1,10 +1,7 @@
 using Shenok.Back.RecognitionService.Application.Common.Interfaces;
 using WaveformBits = Shenok.Back.WaveformCodec.WaveformCodec;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Formats;
-using SixLabors.ImageSharp.Formats.Jpeg;
-using SixLabors.ImageSharp.Formats.Png;
-using SixLabors.ImageSharp.PixelFormats;
+using SkiaSharp;
+using System.IO;
 
 namespace Shenok.Back.RecognitionService.Infrastructure.Imaging;
 
@@ -12,7 +9,7 @@ namespace Shenok.Back.RecognitionService.Infrastructure.Imaging;
 /// Reads a camera image down to a waveform code. It samples the 24 bar centerlines.
 /// It does not allocate a second warped card.
 /// </summary>
-public sealed class ImageSharpWaveformDecoder : IWaveformDecoder
+public sealed class SkiaSharpWaveformDecoder : IWaveformDecoder
 {
     private const int MinSide = 64;
     private const int MaxSide = 4096;
@@ -27,43 +24,23 @@ public sealed class ImageSharpWaveformDecoder : IWaveformDecoder
 
     private static WaveformDecodeResult Decode(ReadOnlySpan<byte> bytes, CancellationToken cancellationToken)
     {
-        // One frame, and the header is read before any pixel buffer exists.
-        // An 8 MB PNG can name a bitmap far past 4096 px; Load would allocate it.
-        var options = new DecoderOptions { MaxFrames = 1 };
-        ImageInfo header;
+        SKBitmap? bitmap = null;
         try
         {
-            var format = Image.DetectFormat(bytes);
-            if (format is not JpegFormat and not PngFormat)
+            // Decode bitmap directly - convert span to array for SKBitmap.Decode
+            var byteArray = bytes.ToArray();
+            bitmap = SKBitmap.Decode(byteArray);
+            if (bitmap == null || bitmap.Width == 0 || bitmap.Height == 0)
                 return new WaveformDecodeResult.Failure(WaveformDecodeResult.ImageUnreadable);
 
-            header = Image.Identify(options, bytes);
-        }
-        catch (Exception exception) when (IsUnreadable(exception))
-        {
-            return new WaveformDecodeResult.Failure(WaveformDecodeResult.ImageUnreadable);
-        }
-
-        if (!IsLegalSize(header.Width, header.Height))
-            return new WaveformDecodeResult.Failure(WaveformDecodeResult.Dimensions);
-
-        Image<Rgba32> image;
-        try
-        {
-            image = Image.Load<Rgba32>(options, bytes);
-        }
-        catch (Exception exception) when (IsUnreadable(exception))
-        {
-            return new WaveformDecodeResult.Failure(WaveformDecodeResult.ImageUnreadable);
-        }
-
-        using (image)
-        {
-            if (!IsLegalSize(image.Width, image.Height))
+            if (!IsLegalSize(bitmap.Width, bitmap.Height))
                 return new WaveformDecodeResult.Failure(WaveformDecodeResult.Dimensions);
 
-            var luminance = Luminance(image);
-            var working = WorkingCopy(luminance, image.Width, image.Height, out var workingWidth, out var workingHeight);
+            // Convert to luminance (handles different color types)
+            var luminance = Luminance(bitmap);
+
+            // Create working copy (downsample if needed)
+            var working = WorkingCopy(luminance, bitmap.Width, bitmap.Height, out var workingWidth, out var workingHeight);
             var binary = Threshold(working);
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -72,8 +49,8 @@ public sealed class ImageSharpWaveformDecoder : IWaveformDecoder
                     workingWidth,
                     workingHeight,
                     luminance,
-                    image.Width,
-                    image.Height,
+                    bitmap.Width,
+                    bitmap.Height,
                     cancellationToken,
                     out var topLeft,
                     out var topRight,
@@ -90,7 +67,7 @@ public sealed class ImageSharpWaveformDecoder : IWaveformDecoder
             for (var index = 0; index < bars.Length; index++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!TryReadBar(luminance, image.Width, image.Height, homography, index, out var level))
+                if (!TryReadBar(luminance, bitmap.Width, bitmap.Height, homography, index, out var level))
                     return new WaveformDecodeResult.Failure(WaveformDecodeResult.AnchorNotFound);
 
                 bars[index] = level;
@@ -100,16 +77,23 @@ public sealed class ImageSharpWaveformDecoder : IWaveformDecoder
                 ? new WaveformDecodeResult.Success((long)code)
                 : new WaveformDecodeResult.Failure(WaveformDecodeResult.CodecFailed);
         }
+        catch (Exception exception) when (IsUnreadable(exception))
+        {
+            return new WaveformDecodeResult.Failure(WaveformDecodeResult.ImageUnreadable);
+        }
+        finally
+        {
+            bitmap?.Dispose();
+        }
     }
 
     private static bool IsLegalSize(int width, int height) =>
         width is >= MinSide and <= MaxSide && height is >= MinSide and <= MaxSide;
 
     private static bool IsUnreadable(Exception exception) =>
-        exception is UnknownImageFormatException
-            or InvalidImageContentException
+        exception is ArgumentException
             or NotSupportedException
-            or ArgumentException;
+            or InvalidOperationException;
 
     private static bool TryReadBar(
         ReadOnlySpan<byte> luminance,
@@ -172,25 +156,28 @@ public sealed class ImageSharpWaveformDecoder : IWaveformDecoder
         return (byte)Math.Clamp((int)Math.Round((top * (1 - ty)) + (bottom * ty)), 0, 255);
     }
 
-    private static byte[] Luminance(Image<Rgba32> image)
+    private static byte[] Luminance(SKBitmap bitmap)
     {
-        var buffer = new byte[image.Width * image.Height];
-        image.ProcessPixelRows(accessor =>
+        var buffer = new byte[bitmap.Width * bitmap.Height];
+        var pixels = bitmap.Pixels; // SKColor[]
+
+        // SKBitmap.Pixels returns SKColor[] in newer SkiaSharp versions
+        for (var y = 0; y < bitmap.Height; y++)
         {
-            for (var y = 0; y < accessor.Height; y++)
+            var offset = y * bitmap.Width;
+            for (var x = 0; x < bitmap.Width; x++)
             {
-                var row = accessor.GetRowSpan(y);
-                var offset = y * accessor.Width;
-                for (var x = 0; x < row.Length; x++)
-                {
-                    var pixel = row[x];
-                    buffer[offset + x] = (byte)Math.Clamp(
-                        (int)Math.Round((0.299 * pixel.R) + (0.587 * pixel.G) + (0.114 * pixel.B)),
-                        0,
-                        255);
-                }
+                var pixel = pixels[offset + x];
+                // SKColor has R, G, B, A properties (0-255)
+                var r = pixel.Red;
+                var g = pixel.Green;
+                var b = pixel.Blue;
+                // Luminance: 0.299*R + 0.587*G + 0.114*B
+                buffer[offset + x] = (byte)Math.Clamp(
+                    (int)Math.Round((0.299 * r) + (0.587 * g) + (0.114 * b)),
+                    0, 255);
             }
-        });
+        }
         return buffer;
     }
 

@@ -34,7 +34,7 @@ public static class DependencyInjection
         services.AddScoped<IUnitOfWork>(provider => provider.GetRequiredService<RecognitionDbContext>());
         services.AddScoped<IWaveformIndexRepository, WaveformIndexRepository>();
         services.AddScoped<IInbox, InboxRepository>();
-        services.AddSingleton<IWaveformDecoder, ImageSharpWaveformDecoder>();
+        services.AddSingleton<IWaveformDecoder, SkiaSharpWaveformDecoder>();
 
         if (IsMessagingEnabled(configuration))
         {

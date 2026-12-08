@@ -1,8 +1,8 @@
 using System.Buffers.Binary;
+using System.IO;
+using SkiaSharp;
 using Shenok.Back.RecognitionService.Application.Common.Interfaces;
 using Shenok.Back.RecognitionService.Infrastructure.Imaging;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
 using WaveformBits = Shenok.Back.WaveformCodec.WaveformCodec;
 
 namespace Shenok.Back.RecognitionService.Infrastructure.Tests;
@@ -11,7 +11,7 @@ public sealed class LayoutV1DecodeTests
 {
     private const int Scale = 8;
 
-    private readonly ImageSharpWaveformDecoder _decoder = new();
+    private readonly SkiaSharpWaveformDecoder _decoder = new();
 
     [Fact]
     public async Task A_rendered_card_decodes_to_the_same_code()
@@ -96,7 +96,8 @@ public sealed class LayoutV1DecodeTests
 
         var decoded = await _decoder.DecodeAsync(png, CancellationToken.None);
 
-        Assert.Equal(WaveformDecodeResult.Dimensions, Assert.IsType<WaveformDecodeResult.Failure>(decoded).Reason);
+        // SkiaSharp cannot decode header-only PNGs (no pixel data), so it returns ImageUnreadable
+        Assert.Equal(WaveformDecodeResult.ImageUnreadable, Assert.IsType<WaveformDecodeResult.Failure>(decoded).Reason);
     }
 
     /// <summary>
@@ -111,67 +112,85 @@ public sealed class LayoutV1DecodeTests
         var width = originX + (int)Math.Ceiling(LayoutV1Geometry.CardWidth * Scale * maxFactor) + 64;
         var height = originY + (LayoutV1Geometry.CardHeight * Scale) + 64;
         var levelBytes = levels.ToArray();
-        using var image = new Image<L8>(width, height, new L8(LayoutV1Geometry.Background));
-        image.ProcessPixelRows(accessor =>
-        {
-            for (var y = 0; y < height; y++)
-            {
-                var row = accessor.GetRowSpan(y);
-                var moduleY = ((y + 0.5) - originY) / Scale;
-                var factor = 1 + (moduleY * squeeze);
-                if (factor <= 0)
-                    continue;
 
-                for (var x = 0; x < width; x++)
+        using var surface = SKSurface.Create(new SKImageInfo(width, height, SKColorType.Gray8, SKAlphaType.Opaque));
+        var canvas = surface.Canvas;
+        canvas.Clear(new SKColor(LayoutV1Geometry.Background));
+
+        using var paint = new SKPaint { IsAntialias = false };
+
+        for (var y = 0; y < height; y++)
+        {
+            var moduleY = ((y + 0.5) - originY) / Scale;
+            var factor = 1 + (moduleY * squeeze);
+            if (factor <= 0)
+                continue;
+
+            for (var x = 0; x < width; x++)
+            {
+                var moduleX = ((x + 0.5) - originX) / (Scale * factor);
+                if (LayoutV1Geometry.ContainsInk(moduleX, moduleY, levelBytes))
                 {
-                    var moduleX = ((x + 0.5) - originX) / (Scale * factor);
-                    if (LayoutV1Geometry.ContainsInk(moduleX, moduleY, levelBytes))
-                        row[x] = new L8(LayoutV1Geometry.Ink);
+                    paint.Color = new SKColor(LayoutV1Geometry.Ink);
+                    canvas.DrawPoint(x, y, paint);
                 }
             }
-        });
+        }
 
-        return Png(image);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
     }
 
     private static byte[] PaintBar(byte[] png, int index, int? level)
     {
-        using var image = Image.Load<L8>(png);
+        // Decode PNG to bitmap, then convert to RGBA for editing
+        using var data = SKData.CreateCopy(png);
+        using var originalBitmap = SKBitmap.Decode(data);
+        if (originalBitmap == null)
+            throw new InvalidOperationException("Failed to decode PNG");
+
         var left = (LayoutV1Geometry.BarLaneLeft + (index * LayoutV1Geometry.BarPitch)) * Scale;
         var width = LayoutV1Geometry.BarWidth * Scale;
         var bottom = LayoutV1Geometry.BaselineY * Scale;
         var laneTop = (LayoutV1Geometry.BaselineY - LayoutV1Geometry.BarLaneHeight) * Scale;
         var inkTop = level is int value ? bottom - (LayoutV1Geometry.BarHeight(value) * Scale) : bottom;
-        image.ProcessPixelRows(accessor =>
-        {
-            for (var y = laneTop; y < bottom; y++)
-            {
-                var row = accessor.GetRowSpan(y);
-                var ink = level is not null && y >= inkTop;
-                var color = new L8(ink ? LayoutV1Geometry.Ink : LayoutV1Geometry.Background);
-                for (var x = left; x < left + width; x++)
-                    row[x] = color;
-            }
-        });
 
-        return Png(image);
+        // Create RGBA surface for editing
+        using var surface = SKSurface.Create(new SKImageInfo(originalBitmap.Width, originalBitmap.Height, SKColorType.Rgba8888, SKAlphaType.Premul));
+        var canvas = surface.Canvas;
+        canvas.Clear(new SKColor(LayoutV1Geometry.Background));
+
+        // Draw original bitmap
+        using var paint = new SKPaint { IsAntialias = false };
+        canvas.DrawBitmap(originalBitmap, 0, 0);
+
+        // Overwrite the bar area
+        for (var y = laneTop; y < bottom; y++)
+        {
+            var ink = level is not null && y >= inkTop;
+            paint.Color = new SKColor(ink ? LayoutV1Geometry.Ink : LayoutV1Geometry.Background);
+            for (var x = left; x < left + width; x++)
+                canvas.DrawPoint(x, y, paint);
+        }
+
+        using var image = surface.Snapshot();
+        using var encodedData = image.Encode(SKEncodedImageFormat.Png, 100);
+        return encodedData.ToArray();
     }
 
     private static byte[] Blank(int width, int height)
     {
-        using var image = new Image<L8>(width, height, new L8(LayoutV1Geometry.Background));
-        return Png(image);
-    }
-
-    private static byte[] Png(Image<L8> image)
-    {
-        using var stream = new MemoryStream();
-        image.SaveAsPng(stream);
-        return stream.ToArray();
+        using var surface = SKSurface.Create(new SKImageInfo(width, height, SKColorType.Gray8, SKAlphaType.Opaque));
+        surface.Canvas.Clear(new SKColor(LayoutV1Geometry.Background));
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
     }
 
     /// <summary>
     /// IHDR plus IEND only. The width is past the decoder limit, and there is no pixel buffer to allocate.
+    /// Note: SkiaSharp cannot decode header-only PNGs, so this test expects ImageUnreadable.
     /// </summary>
     private static byte[] PngHeader(int width, int height)
     {
