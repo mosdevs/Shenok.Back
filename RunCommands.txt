@@ -1,0 +1,172 @@
+# SHENOK - LOCAL BACKEND AND FRONTEND RUN COMMANDS
+# Project root: D:\Shenok
+# Shell: PowerShell. Run the backend and frontend in separate terminals.
+# This is a command reference; copy the relevant section, not the entire file.
+
+# ============================================================================
+# 1. PREREQUISITES / FIRST-TIME SETUP
+# ============================================================================
+# Required: .NET 10 SDK; Node.js 24.3+ within the 24.x line (or another version
+# supported by this project's Expo 58); npm; Docker Desktop using Linux containers.
+# For Android: start an Android emulator with Android SDK tools installed, or use
+# a physical device with an Expo client/development build compatible with Expo 58.
+
+Set-Location 'D:\Shenok'
+dotnet --version
+node --version
+npm --version
+docker --version
+
+# Open Docker Desktop manually, or use this command for its default install path.
+# Wait until Docker reports that its engine is running before continuing.
+Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe" -WindowStyle Hidden
+docker info
+
+# Restore backend dependencies. This is also performed by a normal dotnet run.
+Set-Location 'D:\Shenok\Shenok.Back'
+dotnet restore .\Shenok.Back.slnx
+
+# Configure the three required Aspire parameters for local development.
+# This block creates only missing/empty keys and preserves existing values.
+# Secrets are stored in .NET User Secrets, not in this file or source control.
+$appHost = 'D:\Shenok\Shenok.Back\src\AppHost\Shenok.Back.AppHost\Shenok.Back.AppHost.csproj'
+$secretOutput = @(dotnet user-secrets list --project $appHost --json)
+if ($LASTEXITCODE -ne 0) { throw 'Could not read AppHost user secrets.' }
+$secretJson = ($secretOutput | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+if ([string]::IsNullOrWhiteSpace($secretJson)) { $secretJson = '{}' }
+$storedSecrets = $secretJson | ConvertFrom-Json -ErrorAction Stop
+$secretNames = @('Parameters:internal-api-key', 'Parameters:jwt-signing-key', 'Parameters:playback-signing-key')
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+try {
+    foreach ($name in $secretNames) {
+        $existing = $storedSecrets.PSObject.Properties[$name]
+        if ($null -eq $existing -or [string]::IsNullOrWhiteSpace([string]$existing.Value)) {
+            $bytes = New-Object byte[] 48
+            $rng.GetBytes($bytes)
+            $newSecret = [Convert]::ToBase64String($bytes)
+            dotnet user-secrets set $name $newSecret --project $appHost
+            if ($LASTEXITCODE -ne 0) { throw "Could not configure $name." }
+        }
+    }
+}
+finally {
+    $rng.Dispose()
+    Remove-Variable secretOutput, secretJson, storedSecrets, newSecret, bytes -ErrorAction SilentlyContinue
+}
+
+# Install the frontend dependencies from its existing lock file.
+# Repeat npm ci when package-lock.json changes or dependencies need reinstalling.
+Set-Location 'D:\Shenok\Shenok.Frontend'
+npm ci
+
+# Create .env only if it is missing. Existing settings are preserved.
+if (-not (Test-Path -LiteralPath '.env')) { Copy-Item -LiteralPath '.env.example' -Destination '.env' }
+
+# ============================================================================
+# 2. START BACKEND - TERMINAL 1 (EVERYDAY COMMAND)
+# ============================================================================
+# Docker Desktop must already be running.
+# Aspire starts PostgreSQL, Azurite blob storage, RabbitMQ, the Content container,
+# Identity, Engagement, Recognition, and the Gateway. Do not start each API alone.
+# Startup migrations are enabled by AppHost. FFmpeg/ffprobe are included in the
+# Content Docker image; a host FFmpeg install is not needed to run that service.
+# PostgreSQL data persists in the Docker volume shenok-postgres-data, including
+# registered accounts. Keep this volume when restarting or cleaning containers.
+# The first launch needs network access to restore packages and build/pull images.
+
+Set-Location 'D:\Shenok\Shenok.Back'
+dotnet run --project 'D:\Shenok\Shenok.Back\src\AppHost\Shenok.Back.AppHost\Shenok.Back.AppHost.csproj' --launch-profile http
+
+# Keep this terminal running. Wait for the Aspire resources to become healthy.
+# Content may show Building while Docker restores NuGet packages and publishes
+# its image. Engagement and Gateway wait for Content; /health is not ready until
+# those dependencies finish. Check the dashboard for build progress or errors.
+# Gateway: http://localhost:5080
+# Gateway owns port 5080 directly; AppHost does not add a proxy on that same port.
+# Aspire dashboard: http://localhost:15007
+# Use the dashboard login URL/token printed in the AppHost terminal.
+# The local HTTP launch profile sets ASPIRE_ALLOW_UNSECURED_TRANSPORT=true,
+# which Aspire requires for its HTTP dashboard/resource endpoints. This setting
+# is scoped to the local HTTP profile; the HTTPS profile keeps its TLS settings.
+# The absolute --project path above also works from a different working directory.
+
+# Optional HTTPS dashboard instead of the HTTP profile above:
+# Run the certificate command once, then use the HTTPS launch command.
+# dotnet dev-certs https --trust
+# dotnet run --project 'D:\Shenok\Shenok.Back\src\AppHost\Shenok.Back.AppHost\Shenok.Back.AppHost.csproj' --launch-profile https
+
+# ============================================================================
+# 3. START FRONTEND - TERMINAL 2 (ANDROID EMULATOR)
+# ============================================================================
+# Start the Android emulator first. These environment settings apply only to this
+# terminal and override .env for this run. The demo shelf is explicitly enabled.
+# 10.0.2.2 is for the standard Android emulator, not a physical phone.
+
+Set-Location 'D:\Shenok\Shenok.Frontend'
+$env:EXPO_PUBLIC_API_BASE_URL = 'http://10.0.2.2:5080'
+$env:EXPO_PUBLIC_ENABLE_DEMO_CONTENT = 'true'
+npm run android -- --clear
+
+# Alternative: start Metro without automatically opening Android, then press a
+# in its terminal for Android, or scan the Expo QR code with a compatible client.
+# npm start -- --clear
+
+# Sign in, open Home, and select a card under the sample-content section.
+# The three sample pages contain six local audio clips and original cover images.
+
+# ============================================================================
+# 4. FRONTEND ON A PHYSICAL ANDROID PHONE OR IPHONE - ALTERNATIVE TO SECTION 3
+# ============================================================================
+# Connect the phone and development computer to the same local network.
+# Find the computer's LAN IPv4 address, then replace 192.168.1.100 below with it.
+# localhost on the phone refers to the phone, not the development computer.
+# Allow local-network access for Node/Expo and the backend through Windows
+# Firewall if prompted. An Expo tunnel alone does not expose the backend API.
+
+ipconfig
+Set-Location 'D:\Shenok\Shenok.Frontend'
+$env:EXPO_PUBLIC_API_BASE_URL = 'http://192.168.1.100:5080'
+$env:EXPO_PUBLIC_ENABLE_DEMO_CONTENT = 'true'
+npm start -- --lan --clear
+
+# Scan the Expo QR code using an appropriate Expo client/development build.
+# Check that http://YOUR_COMPUTER_LAN_IP:5080/health is reachable from the phone.
+# Windows cannot run the iOS simulator; use a physical iPhone or a Mac for iOS.
+
+# REAL BACKEND HLS PLAYBACK ADDRESS:
+# AppHost.cs currently hardcodes Playback__GatewayBaseUrl to http://localhost:5080
+# in TWO places (Content and Gateway). For real server-generated playback URLs,
+# change BOTH values in the following source file before starting the backend:
+# D:\Shenok\Shenok.Back\src\AppHost\Shenok.Back.AppHost\AppHost.cs
+# Android emulator value: http://10.0.2.2:5080
+# Physical device value:  http://YOUR_COMPUTER_LAN_IP:5080
+# Restart the AppHost after changing the source. A parent-shell Playback setting
+# does not override those explicit WithEnvironment values.
+# Bundled sample audio does not use this backend HLS path.
+
+# ============================================================================
+# 5. OPTIONAL CHECKS - A THIRD TERMINAL
+# ============================================================================
+# Check Gateway health after the backend resources have started.
+Invoke-RestMethod -Uri 'http://localhost:5080/health'
+
+# Check frontend TypeScript and produce an Android JavaScript/assets export.
+# An Expo export is not an installable APK and does not launch an emulator.
+Set-Location 'D:\Shenok\Shenok.Frontend'
+npm run typecheck
+npm run export:android
+
+# Hide the sample shelf: set EXPO_PUBLIC_ENABLE_DEMO_CONTENT=false in .env, remove
+# any conflicting shell value below, and restart Expo so it reloads configuration.
+# Remove-Item Env:EXPO_PUBLIC_ENABLE_DEMO_CONTENT -ErrorAction SilentlyContinue
+
+# To use the .env API address again after setting a shell override:
+# Remove-Item Env:EXPO_PUBLIC_API_BASE_URL -ErrorAction SilentlyContinue
+
+# ============================================================================
+# 6. STOP / RESTART
+# ============================================================================
+# Press Ctrl+C in the frontend terminal to stop Metro.
+# Press Ctrl+C in the AppHost terminal to stop the backend orchestration.
+# Restart using sections 2 and 3 (or 4). Do not regenerate existing secret keys
+# for a normal restart; replacing them invalidates existing tokens/playback links.

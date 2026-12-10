@@ -1,0 +1,272 @@
+================================================================================
+SHENOK BACKEND — AUDIT WEAKNESSES AND IMPROVEMENTS (HANDOFF)
+================================================================================
+Date: 2026-11-09
+Scope: IdentityService, ContentService, EngagementService vs scope.md
+Method: Live PostgreSQL (identity, content, engagement); APIs exercised briefly;
+        engagement probe data cleaned up afterward.
+
+--------------------------------------------------------------------------------
+WHAT WORKED (BASELINE)
+--------------------------------------------------------------------------------
+- Identity: unique indexes on username/email/phone; 409 on duplicate register;
+  403 on unverified login; 401 without internal key; public profile exposes only
+  username, displayName, avatarUrl, bio (no secrets).
+- Content: counter row backfill aligned with pages/voices; FK blocks page delete
+  when voices exist; archived playback returns 403; internal counter routes return
+  501 by design (Phase 6 deferred).
+- Engagement: scan idempotency (frozen receipt); unlock independent of follow;
+  sticky completion; backward position ignored unless isSeek; follow/unfollow and
+  progress paths behave per domain rules on live calls.
+- DB guards confirmed: negative counters, zero-byte voice, negative position,
+  duplicate scan_id rejected by constraints.
+
+--------------------------------------------------------------------------------
+EXECUTIVE GAPS (BLOCKS scope.md END-TO-END)
+--------------------------------------------------------------------------------
+1. Gateway (phase 4): No public routes for scan, follow, page view, or progress.
+   Auth shell exists; POST /scans with valid JWT returns 404.
+2. Counters (phase 6): Engagement registers NoOpContentCounters; Content
+   IncrementPlayCount / ApplySubscriberDelta throw CounterUpdateDeferredException
+   mapped to 501. Follow/play in Engagement succeed but counts stay at zero.
+3. Page API shape (Flow E): PageResponse has no subscriberCount or per-voice
+   playCount — Gateway cannot merge Flow E as specified.
+4. Waveform bus (phase 5): Outbox rows exist (WaveformRegistered / Revoked) but
+   published_on is null for all; Recognition index cannot converge.
+5. Live catalog: No Published page in DB at audit time; only Archived + Draft.
+   Signed playlist on a non-archived published voice could not be validated on
+   real data.
+
+--------------------------------------------------------------------------------
+DATA / CORRECTNESS ISSUES ON REAL DB
+--------------------------------------------------------------------------------
+- One Draft page has a Ready voice whose id is NOT in pages.voice_ids (upload
+  without subsequent AddVoiceToPage). Playback and episode order diverge.
+- Archived page still unlockable via Engagement RegisterScan; Content correctly
+  refuses playlist; product rule says archive blocks new scans.
+- subscriber_count and play_count sums were 0 despite follow + counted sessions
+  in probe (expected until phase 6).
+
+================================================================================
+WEAKNESSES (PROBLEM — EVIDENCE — RISK)
+================================================================================
+
+1. Counter pipeline incomplete and lossy after commit
+   Problem: Follow/report progress save state then call IContentCounters; DI uses
+            NoOpContentCounters. Content counter use cases always throw deferred.
+   Evidence: subscribers/plays unchanged; HTTP 501 on internal counter routes.
+   Risk: Double-count impossible today, but silent under-count forever; a future
+         HTTP client that gets 501 after Engagement commit loses sync permanently
+         (Follow returns early on duplicate — retry never calls Content again).
+
+2. PageResponse missing counter projections
+   Problem: ContentMaps.LoadPageAsync builds voices without counter joins.
+   Evidence: Internal page JSON keys omit subscriber/play counts.
+   Risk: Gateway Flow E incomplete; client sees wrong social proof.
+
+3. Read repositories default to AsTracking on gets
+   Problem: PageRepository, VoiceRepository, UserRepository use AsTracking() on
+            GetByIdAsync though DbContext default is NoTracking.
+   Evidence: EF loads full graphs for read-only API paths.
+   Risk: Extra memory/CPU; accidental update patterns.
+
+4. Unbounded creator page list
+   Problem: PageRepository.ListByOwnerAsync has no Take/limit.
+   Evidence: EXPLAIN on scaled rollback showed Sort without LIMIT for owner list.
+   Risk: O(n) growth per creator dashboard.
+
+5. UploadVoice does not update page.voice_ids
+   Problem: Upload creates voice + counter; order list updated only via
+            AddVoiceToPage (separate endpoint).
+   Evidence: voices_not_in_page_order count 1 on live DB.
+   Risk: Publish/reorder/playback logic sees wrong episode list; packaging may
+         work on orphan voices.
+
+6. Packaging poll ignores episode membership
+   Problem: VoicePackagingCoordinator selects all Pending voices by status.
+   Evidence: Ready voice exists off-page order list.
+   Risk: Wasted FFmpeg work; voices Ready but not listable/playable via page.
+
+7. Scan path unaware of page archive status
+   Problem: RegisterScan unlocks by pageId only; no Content status check.
+   Evidence: Unlock succeeded on Archived page; playback 403.
+   Risk: Violates scope “archive blocks new scans”; confusing UX.
+
+8. Identity public profile query over-fetches
+   Problem: GetByUsernameAsync tracks full User entity including password_hash.
+   Evidence: ~200 byte row vs ~49 byte public projection in pg_column_size sample.
+   Risk: Minor perf/leak surface in logs/caches; not API leak today.
+
+9. OTP hashing and challenge hygiene
+   Problem: OTP stored as SHA-256 of code; multiple active challenges possible
+            per (user, purpose, destination) until consumed.
+   Evidence: duplicate_active_otps 0 on small DB; design allows accumulation.
+   Risk: Table growth; weaker than peppered HMAC if DB exfiltrated.
+
+10. No retention for auth artifacts
+    Problem: Expired refresh tokens and consumed OTPs not purged.
+    Evidence: live_refresh_tokens high relative to user count on dev DB.
+    Risk: Index bloat and slower auth lookups over time.
+
+11. Template WeatherForecast endpoints remain
+    Problem: Identity and Content expose scaffold controller with internal key.
+    Evidence: HTTP 200 on /WeatherForecast with X-Internal-Key.
+    Risk: Noise in attack surface and OpenAPI; unprofessional in prod.
+
+12. Packaging colocated with HTTP API
+    Problem: Akka poller + FFmpeg in ContentService.Api process.
+    Evidence: Architecture comment in VoicePackagingCoordinator.
+    Risk: CPU spikes on packaging contend with API latency under load.
+
+13. Waveform outbox not published
+    Problem: Outbox write on register/revoke; no publisher consumer in MVP path.
+    Evidence: unpublished_outbox equals total outbox rows.
+    Risk: Recognition cannot decode scans to catalog; Flow B broken at bus layer.
+
+================================================================================
+IMPROVEMENTS (WHAT — WHERE — HOW)
+================================================================================
+
+1. Phase 6 idempotent counters
+   Where:
+     - Shenok.Back.ContentService.Application/Counters/UseCases/IncrementPlayCount.cs
+     - Shenok.Back.ContentService.Application/Counters/UseCases/ApplySubscriberDelta.cs
+     - Shenok.Back.EngagementService.Infrastructure/DependencyInjection.cs (replace
+       NoOpContentCounters)
+     - New: counter receipt tables + EF migration on content DB (or shared pattern)
+   How:
+     - INSERT receipt (idempotency_key) ON CONFLICT DO NOTHING; single UPDATE
+       page_counters / voice_counters with delta and non-negative CHECK.
+     - Keys: follow = "{userId}:{pageId}"; play = playSessionId.
+     - Return Applied flag from SQL (receipt inserted vs duplicate).
+     - Prefer same-transaction outbox from Engagement OR sync HTTP with retry only
+       before marking follow/counted irreversible.
+
+2. Expose counters on page read model
+   Where:
+     - Shenok.Back.ContentService.Application/Common/ContentMaps.cs
+     - Shenok.Back.ContentService.Application/Common/ContentContracts.cs (PageResponse,
+       VoiceSummary)
+     - Optional: dedicated read query joining page_counters / voice_counters
+   How:
+     - Project subscriberCount on page; playCount per voice in one query (no load-
+       Page-then-increment antipattern).
+
+3. NoTracking on read paths
+   Where:
+     - Infrastructure/Persistence/Repositories/PageRepository.cs
+     - Infrastructure/Persistence/Repositories/VoiceRepository.cs
+     - Identity Infrastructure/Persistence/Repositories/UserRepository.cs
+   How:
+     - AsNoTracking() for GET use cases; AsTracking() or explicit Update() only
+       on mutate use cases (already partially done elsewhere).
+
+4. Paginate list by owner
+   Where: PageRepository.ListByOwnerAsync + caller use cases
+   How:
+     - Required limit (configurable cap); cursor on (created_at, id).
+     - Migration: index ix_pages_owner_created_id on (owner_id, created_at, id).
+
+5. Atomic upload + episode order
+   Where: Shenok.Back.ContentService.Application/Voices/UseCases/UploadVoice/UploadVoice.cs
+   How:
+     - After Voice.CreatePending, page.AddVoiceReference(voice.Id, status) in same
+       unit of work before SaveChanges (mirror AddVoiceToPage logic).
+
+6. Packaging eligibility
+   Where: Shenok.Back.ContentService.Infrastructure/Packaging/VoicePackagingCoordinator.cs
+   How:
+     - SQL/filter: Pending AND voice id in parent page.voice_ids (jsonb contains).
+     - Partial index: CREATE INDEX ... ON voices (id) WHERE packaging_status = 'Pending';
+
+7. Archive gate before unlock
+   Where: Gateway scan saga (when implemented) and/or RegisterScan preconditions
+   How:
+     - Load page status from Content; reject Draft/Archived before Engagement unlock.
+
+8. Slim public profile query
+   Where: GetPublicProfileUseCase + IUserRepository (add GetPublicByUsernameAsync)
+   How:
+     - SELECT username, display_name, avatar_url, bio only.
+
+9. OTP hardening
+   Where: OtpIssuer, OtpChallenge aggregate, OtpChallengeRepository
+   How:
+     - HMAC-SHA256(code, server pepper) instead of plain SHA-256.
+     - On StageOneAsync: mark prior active challenges consumed for same destination.
+
+10. Auth retention job
+    Where: Identity Infrastructure (hosted service or migration SQL job)
+    How:
+      - DELETE refresh_tokens WHERE expires_at < now() OR is_revoked older than N days.
+      - DELETE otp_challenges WHERE is_consumed OR expires_at < now().
+
+11. Remove scaffold controllers
+    Where:
+      - Shenok.Back.IdentityService.Api/Controllers/WeatherForecastController.cs
+      - Shenok.Back.ContentService.Api/Controllers/WeatherForecastController.cs
+
+12. Optional packaging worker
+    Where: new Shenok.Back.ContentService.Worker or Aspire project
+    How:
+      - Move VoicePackagingCoordinator host out of API; API stays HTTP-only.
+
+13. Outbox publisher + Recognition inbox (phase 5)
+    Where:
+      - Content outbox publisher (unpublished filter index exists)
+      - RecognitionService inbox consumer
+    How:
+      - RabbitMQ per scope.md; at-least-once with inbox dedupe by event id.
+
+================================================================================
+PERFORMANCE NOTES
+================================================================================
+Quick wins (low risk):
+- Public profile and page/voice list projections (narrow SELECT).
+- AsNoTracking on read repositories.
+- Owner page list limit + composite index.
+- Partial index for Pending packaging queue.
+
+Measured on local schema (small data; rollback load test):
+- Username lookup: index scan ~0.02 ms execution.
+- Voices by page_id: index scan ~0.02 ms for 25 rows.
+- First request after cold start can be 100ms–1s+ (JIT), not DB.
+
+Defer until traffic:
+- Separate packaging worker process.
+- Dapper for heavy read dashboards if EF projections insufficient.
+
+================================================================================
+SUGGESTED IMPLEMENTATION ORDER
+================================================================================
+1. Phase 6 counters + receipt tables + wire real IContentCounters (unblocks metrics)
+2. PageResponse counter fields (unblocks Gateway Flow E merge)
+3. Gateway routes: scan, follow, GET page, progress (phase 4)
+4. UploadVoice + voice_ids fix + packaging filter (catalog correctness)
+5. Archive check on scan saga
+6. Phase 5 outbox publisher + Recognition inbox
+7. Identity hygiene: profile projection, OTP pepper, token/OTP cleanup, remove WeatherForecast
+8. Optional: packaging worker split
+
+================================================================================
+KEY FILE POINTERS (RELATIVE TO Shenok.Back/)
+================================================================================
+scope.md
+src/Gateway/Shenok.Back.Gateway.Api/GatewayHost.cs
+src/Services/Engagement/.../DependencyInjection.cs (NoOpContentCounters)
+src/Services/Engagement/.../RegisterScan/RegisterScan.cs
+src/Services/Engagement/.../FollowPage/FollowPage.cs
+src/Services/Engagement/.../ReportProgress/ReportProgress.cs
+src/Services/Content/.../IncrementPlayCount.cs
+src/Services/Content/.../ApplySubscriberDelta.cs
+src/Services/Content/.../UseCaseHttp.cs (501 mapping)
+src/Services/Content/.../ContentMaps.cs
+src/Services/Content/.../UploadVoice/UploadVoice.cs
+src/Services/Content/.../VoicePackagingCoordinator.cs
+src/Services/Content/.../IssuePlaylist/IssuePlaylist.cs
+src/Services/Identity/.../UserRepository.cs
+src/Services/Identity/.../GetPublicProfile/GetPublicProfile.cs
+
+================================================================================
+END OF HANDOFF
+================================================================================

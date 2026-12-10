@@ -1,20 +1,35 @@
-# Visual Studio
+# IDE
 .vs/
-bin/
-obj/
-
-# User-specific files
+.vscode/
+.idea/
 *.user
 *.suo
 
-# Visual Studio Code
-.vscode/
+# .NET
+bin/
+obj/
+TestResults/
+artifacts/
 
-# JetBrains Rider
-.idea/
+# Frontend
+node_modules/
+dist/
+build/
+.next/
+coverage/
 
 # Logs
 *.log
+ErrorLog.txt
 
-# Test results
-TestResults/
+# Environment files
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# Local tools and temporary files
+.cursor/
+.tools/
+.expo/
+graphify-out/

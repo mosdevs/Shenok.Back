@@ -1,0 +1,304 @@
+Shenok phase 6 — install guide
+Checked on this PC: 2026-11-10
+Source: Remainings.md section 6 (Aspire AppHost, then one end-to-end pass)
+
+This file tells you what to install before coding the AppHost.
+It is not a Python package list. Do not run: pip install -r Requirements.txt
+
+Phase 6 does not add product features. It starts the five APIs together
+with Postgres, Azurite, and RabbitMQ, then walks Flows A–F once through
+the Gateway. Postgres, Azurite, and RabbitMQ run as containers. You do
+not install them as Windows services.
+
+
+1. Already on this machine
+--------------------------
+.NET SDK 10.0.402
+    The solution targets net10.0. This SDK is enough. A newer 10.0.x
+    SDK is optional.
+
+dotnet-ef 10.0.14
+    Already installed as a global tool. The APIs migrate on startup
+    when Database__MigrateOnStartup=true. You do not need it to boot
+    the AppHost.
+
+FFmpeg 9.0.2 and ffprobe 9.0.2 (Gyan full build)
+    Both are on PATH. They cover a Content process that runs directly
+    on Windows. They do not cover the Content container. Step 4 of
+    section 6.1 still installs ffmpeg and ffprobe inside that image.
+    Do not install FFmpeg again on Windows.
+
+winget 1.29.380
+
+Docker Desktop, per-user install
+    The app is here:
+    %LOCALAPPDATA%\Programs\DockerDesktop\Docker Desktop.exe
+    The engine was not running, and docker.exe was not on PATH.
+    Finish section 2 before writing the AppHost.
+
+
+2. Start Docker, then install the Aspire CLI
+---------------------------------------------
+Open a new PowerShell window for every check below. An old window
+keeps the PATH it had when it opened.
+
+2.1 Start the engine
+
+    Start "Docker Desktop" from the Start menu.
+    Wait until the whale icon is steady and the window says the engine
+    is running. The first launch can take several minutes. It may turn
+    on WSL 2 and create Docker's own distro. This PC had no WSL
+    distribution installed, so that first launch is required.
+
+    Use Linux containers. Phase 6 images (Postgres, RabbitMQ, Azurite,
+    the Content API) are Linux images.
+
+    In the new PowerShell window:
+
+        docker version
+        docker info --format "{{.OSType}} {{.ServerVersion}}"
+
+    OSType must be linux. If PowerShell says docker is not recognized,
+    add the per-user CLI folder for this user and open another window:
+
+        $dockerBin = Join-Path $env:LOCALAPPDATA "Programs\DockerDesktop\resources\bin"
+        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        if ($userPath -notlike "*$dockerBin*") {
+            [Environment]::SetEnvironmentVariable("Path", "$userPath;$dockerBin", "User")
+        }
+
+    Then open a new PowerShell window and run docker version again.
+
+    Quick engine check, using the full path, before PATH is fixed:
+
+        & "$env:LOCALAPPDATA\Programs\DockerDesktop\resources\bin\docker.exe" version
+
+    If that reports "docker_engine" or "pipe" not found, Docker Desktop
+    is still stopped. Start it and wait. Do not install a second Docker.
+
+2.2 Aspire CLI
+
+    The Aspire CLI was not installed. dotnet tool list -g showed only
+    dotnet-ef. Install the latest stable CLI:
+
+        dotnet tool install -g Aspire.Cli
+        aspire --version
+
+    If aspire is not recognized, the global tools folder is missing
+    from PATH. Add it, then open a new window:
+
+        $tools = Join-Path $env:USERPROFILE ".dotnet\tools"
+        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        if ($userPath -notlike "*$tools*") {
+            [Environment]::SetEnvironmentVariable("Path", "$userPath;$tools", "User")
+        }
+
+    With Docker running:
+
+        aspire doctor
+
+    Doctor should report the .NET 10 SDK and a healthy container
+    runtime. Fix anything it marks as blocking before scaffolding
+    the AppHost.
+
+2.3 AppHost project template
+
+    dotnet new list aspire on this PC showed only the MAUI service-
+    defaults template. The aspire-apphost template was absent.
+    Install the templates that match the CLI you just installed:
+
+        dotnet new install Aspire.ProjectTemplates
+        dotnet new list aspire
+
+    The list must include the short name aspire-apphost.
+    That is the template section 6.1 step 1 uses.
+
+    To pin a version later, pin the CLI and the templates to the same
+    version. The Aspire docs used 13.6.0 as their example:
+
+        dotnet tool install -g Aspire.Cli --version 13.6.0
+        dotnet new install Aspire.ProjectTemplates::13.6.0
+
+    Use one approach: latest stable, or one pinned version for both.
+    Do not mix them.
+
+2.4 Confirm the four commands
+
+        dotnet --version
+        docker version
+        aspire --version
+        dotnet new list aspire
+
+    Expected:
+    - dotnet prints a 10.0.x SDK
+    - docker client and server both answer, OSType linux
+    - aspire prints a version
+    - aspire-apphost is in the template list
+    - ffmpeg -version and ffprobe -version still print 9.x
+
+
+3. Leave these uninstalled
+--------------------------
+Postgres, RabbitMQ, and Azurite on Windows.
+    The AppHost starts them as containers and injects connection
+    strings. A local Windows install would fight those containers
+    for ports.
+
+A second container runtime (Podman, Rancher).
+    Docker Desktop is the runtime for this PC.
+
+Node.js, Python, and pip packages.
+    The AppHost is C#. There is no Python service in phase 6.
+
+Kavenegar API key, an SMS provider, and an email webhook.
+    In Development, with Kavenegar:ApiKey empty, Identity keeps the
+    in-memory SMS and email senders. Leave the key empty for local
+    runs. Outside Development the API refuses to boot without
+    Kavenegar:ApiKey, Kavenegar:Template, and Email:WebhookUrl.
+
+OpenCV, Emgu, Kubernetes, a service mesh, Kafka, MassTransit.
+    Section 6.4 excludes them. Recognition must not reference
+    FFmpeg, OpenCV, Emgu, Akka, or Aspire.
+
+Aspire packages inside Identity, Content, Engagement, Recognition,
+or the Gateway.
+    Hosting packages and ServiceDefaults stay in the AppHost.
+    Do not call AddServiceDiscovery from a service.
+    Do not scaffold the Aspire starter app. That starter adds a
+    ServiceDefaults project and sample services this repo does not use.
+    Use only: dotnet new aspire-apphost
+
+Host ports for Identity, Content, Engagement, and Recognition.
+    The Gateway is the only public endpoint. The four APIs stay
+    internal in the default local profile.
+
+Committed secrets.
+    The AppHost generates InternalAuth:ApiKey, Jwt:SigningKey
+    (at least 32 characters), and Playback:SigningKey at run time
+    and injects the same values into every process that reads them.
+    Development appsettings keep empty keys.
+
+
+4. NuGet packages — add these only after the AppHost project exists
+-------------------------------------------------------------------
+Run these from src\AppHost\Shenok.Back.AppHost, not from the repo root,
+and not before that project exists. aspire add writes the package
+reference into the AppHost. The five APIs do not get these packages.
+
+    aspire add postgres
+    aspire add rabbitmq
+    aspire add azure-storage
+
+Official package ids:
+    Aspire.Hosting.PostgreSQL
+    Aspire.Hosting.RabbitMQ
+    Aspire.Hosting.Azure.Storage
+
+Azurite is the local blob emulator. The storage integration selects
+it with RunAsEmulator(). Content is the only API that receives
+ConnectionStrings__blobs.
+
+What each container must emit:
+
+    Postgres databases: identity, content, engagement, recognition
+        ConnectionStrings__identity
+        ConnectionStrings__content
+        ConnectionStrings__engagement
+        ConnectionStrings__recognition
+    Azurite, Content only
+        ConnectionStrings__blobs
+    RabbitMQ, Content and Recognition
+        ConnectionStrings__rabbitmq
+        Messaging__Enabled=true
+    Every API
+        InternalAuth__ApiKey   (one shared value)
+        Database__MigrateOnStartup=true
+    Identity and Gateway
+        Jwt__SigningKey         (one shared value, 32+ characters)
+        issuer shenok, audience shenok-mobile
+    Content and Gateway
+        Playback__SigningKey    (one shared value)
+        Playback__GatewayBaseUrl = the Gateway public origin
+    Engagement
+        ContentCounters__BaseUrl = Content's internal base URL
+    Gateway
+        Gateway__IdentityBaseUrl
+        Gateway__ContentBaseUrl
+        Gateway__EngagementBaseUrl
+        Gateway__RecognitionBaseUrl
+        Gateway__AllowFixtureDecoder=false
+
+Missing ConnectionStrings:content or ConnectionStrings:blobs already
+throws at Content startup. Missing ContentCounters:BaseUrl already
+throws at Engagement startup. Missing ConnectionStrings:rabbitmq
+throws when messaging is enabled. A blank InternalAuth:ApiKey stops
+Recognition before it listens.
+
+
+5. Implementation order, after section 2.4 passes
+-------------------------------------------------
+Do this in Shenok.Back. Do not rewrite Identity, Content, Engagement,
+Recognition, or Gateway behavior while wiring the host.
+
+1. Create src\AppHost\Shenok.Back.AppHost with:
+       dotnet new aspire-apphost
+   Add it to Shenok.Back.slnx. Reference the five API projects:
+       Shenok.Back.IdentityService.Api
+       Shenok.Back.ContentService.Api
+       Shenok.Back.EngagementService.Api
+       Shenok.Back.RecognitionService.Api
+       Shenok.Back.Gateway.Api
+
+2. Add Postgres (four databases), Azurite, and RabbitMQ.
+   Map them with WithReference / WithEnvironment onto the keys in
+   section 4. Keep appsettings.json Messaging:Enabled false so the
+   existing tests still boot without a broker.
+
+3. Inject one local internal API key, one JWT signing key, and one
+   playback signing key. Wire Gateway base URLs to the internal
+   service URLs. Set Gateway__AllowFixtureDecoder=false.
+   Publish only the Gateway port.
+
+4. Add a Content Dockerfile, or a project publish image, that installs
+   ffmpeg and ffprobe on PATH and copies the published API.
+   Recognition and the Gateway do not install FFmpeg or OpenCV.
+
+5. Boot the AppHost.
+   GET /health on the Gateway and on each internal service returns 200.
+   GET /ready on Identity, Content, Engagement, and Recognition
+   returns ready. Content and Recognition include the waveform-broker
+   check because messaging is enabled.
+
+6. Run the existing test suites. They must pass with Messaging:Enabled
+   false and without a broker.
+
+7. Walk section 6.2 once, as a verified user, through the Gateway only:
+   Flow A register, OTP confirm, internal ContentCreator grant,
+   upload, package until Ready, publish, register a layout version 1
+   waveform, confirm Recognition indexed it, revoke, confirm the
+   tombstone.
+   Flow B scan, including a repeated scanId, a bad image, an unknown
+   code, a revoked card, and an archived page.
+   Playback of the playlist and one segment, then a bad signature.
+   Flow E page read for owner, listener, and stranger.
+   Flow C follow and unfollow, including a second unfollow at zero.
+   Flow F playback plus progress, one play count, no rewind, completed
+   stays true.
+   Restart Recognition and redeliver the same waveform event id.
+   The index still has one row.
+
+8. After that pass is green, update the status tables in scope.md,
+   plan.md, ContentPlan.md, EngagementPlan.md, GatewayPlan.md, and
+   RecognitionPlan.md. Section 6.4 stays out of scope.
+
+
+6. Docs used for the install commands
+--------------------------------------
+https://learn.microsoft.com/dotnet/core/install/windows
+https://docs.docker.com/desktop/setup/install/windows-install/
+https://aspire.dev/get-started/install-cli/
+https://aspire.dev/get-started/prerequisites/
+https://aspire.dev/get-started/aspire-sdk-templates/
+https://aspire.dev/integrations/databases/postgres/postgres-host/
+https://aspire.dev/integrations/messaging/rabbitmq/rabbitmq-host/
+https://aspire.dev/integrations/cloud/azure/azure-storage-blobs/azure-storage-blobs-host/

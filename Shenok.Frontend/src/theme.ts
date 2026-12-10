@@ -1,0 +1,20 @@
+export const theme = {
+  colors: {
+    background: '#FCF9F8',
+    surface: '#FFFFFF',
+    surfaceSoft: '#F6F3F2',
+    surfaceRaised: '#F0EDED',
+    ink: '#1C1B1B',
+    muted: '#756964',
+    line: '#E3BEB6',
+    coral: '#FF5E36',
+    coralDeep: '#B42901',
+    coralTint: '#FFDAD2',
+    teal: '#366572',
+    tealTint: '#B8E7F7',
+    error: '#BA1A1A',
+    white: '#FFFFFF',
+  },
+  radius: { sm: 12, card: 22, panel: 28, pill: 999 },
+  spacing: { xs: 4, sm: 8, md: 16, lg: 24, xl: 32 },
+} as const;

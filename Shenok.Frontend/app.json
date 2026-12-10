@@ -1,0 +1,45 @@
+{
+  "expo": {
+    "name": "Shenok",
+    "slug": "shenok-mobile",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "dev.shenok.mobile",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Shenok uses the camera to scan printed audio waveforms.",
+        "NSPhotoLibraryUsageDescription": "Choose a photo of a printed Shenok waveform to identify its audio."
+      }
+    },
+    "android": {
+      "package": "dev.shenok.mobile",
+      "usesCleartextTraffic": true,
+      "adaptiveIcon": {
+        "backgroundColor": "#FCF9F8",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-audio",
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Choose a photo of a printed Shenok waveform to identify its audio.",
+          "cameraPermission": "Take a photo of a printed Shenok waveform to identify its audio.",
+          "microphonePermission": false
+        }
+      ],
+      "expo-document-picker"
+    ]
+  }
+}
